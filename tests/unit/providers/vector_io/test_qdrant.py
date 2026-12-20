@@ -8,83 +8,103 @@ import uuid
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
-from qdrant_client import models
+from qdrant_client import AsyncQdrantClient, models
 
 from ogx.core.storage.datatypes import KVStoreReference
 from ogx.providers.remote.vector_io.qdrant import qdrant as qdrant_module
 from ogx.providers.remote.vector_io.qdrant.config import QdrantVectorIOConfig
 from ogx.providers.remote.vector_io.qdrant.qdrant import QdrantIndex, QdrantVectorIOAdapter, convert_id
 from ogx.providers.utils.memory.vector_store import ChunkForDeletion
-from ogx_api import VectorStore
+from ogx_api import ChunkMetadata, EmbeddedChunk, VectorStore
+
+QDRANT_URL = "http://localhost:6333"
 
 
 def _vector_store() -> VectorStore:
+    # Each test gets its own collection so repeated runs against a persistent
+    # Qdrant instance do not see points left over from an earlier test.
     return VectorStore(
-        identifier="test-store",
+        identifier=f"test-store-{uuid.uuid4().hex}",
         provider_id="test_provider",
         embedding_model="test_model",
         embedding_dimension=4,
     )
 
 
-def _make_index(client: AsyncMock) -> QdrantIndex:
-    return QdrantIndex(client, _vector_store())
-
-
-def _make_adapter() -> QdrantVectorIOAdapter:
-    config = QdrantVectorIOConfig(persistence=KVStoreReference(backend="kv_default", namespace="ns"))
-    return QdrantVectorIOAdapter(config=config, inference_api=MagicMock(), files_api=None)
-
-
-# ---------------------------------------------------------------------------
-# QdrantIndex: the payload index schema uses the TextIndexType enum (mypy
-# rejects the bare "text" string), and delete_chunks passes deterministic
-# UUID point ids built from the chunk ids.
-# ---------------------------------------------------------------------------
-
-
-async def test_initialize_creates_payload_index_with_text_enum():
-    client = AsyncMock()
-    client.collection_exists.return_value = False
-    index = _make_index(client)
-
-    await index.initialize()
-
-    kwargs = client.create_payload_index.await_args.kwargs
-    assert kwargs["field_name"] == "chunk_content.content"
-    assert kwargs["field_schema"].type == models.TextIndexType.TEXT
-
-
-async def test_initialize_skips_when_collection_exists():
-    client = AsyncMock()
-    client.collection_exists.return_value = True
-    index = _make_index(client)
-
-    await index.initialize()
-
-    client.create_collection.assert_not_awaited()
-    client.create_payload_index.assert_not_awaited()
-
-
-async def test_delete_chunks_passes_deterministic_uuid_point_ids():
-    client = AsyncMock()
-    index = _make_index(client)
-
-    await index.delete_chunks(
-        [
-            ChunkForDeletion(chunk_id="chunk-1", document_id="doc-1"),
-            ChunkForDeletion(chunk_id="chunk-2", document_id="doc-1"),
-        ]
+def _chunk(chunk_id: str) -> EmbeddedChunk:
+    return EmbeddedChunk(
+        content=f"content of {chunk_id}",
+        chunk_id=chunk_id,
+        metadata={"document_id": "doc-1"},
+        chunk_metadata=ChunkMetadata(document_id="doc-1", chunk_id=chunk_id),
+        embedding=[0.1, 0.2, 0.3, 0.4],
+        embedding_model="test-model",
+        embedding_dimension=4,
     )
 
-    kwargs = client.delete.await_args.kwargs
-    assert kwargs["collection_name"] == "test-store"
-    selector = kwargs["points_selector"]
-    assert isinstance(selector, models.PointIdsList)
-    points = list(selector.points)
-    assert points == [convert_id("chunk-1"), convert_id("chunk-2")]
-    for point_id in points:
-        uuid.UUID(point_id)  # must be a valid UUID string for Qdrant
+
+@pytest.fixture
+async def remote_client():
+    client = AsyncQdrantClient(url=QDRANT_URL)
+    try:
+        yield client
+    finally:
+        await client.close()
+
+
+@pytest.fixture
+async def qdrant_index(remote_client):
+    store = _vector_store()
+    index = QdrantIndex(remote_client, store)
+    await index.initialize()
+    try:
+        yield index
+    finally:
+        await remote_client.delete_collection(collection_name=store.identifier)
+
+
+# ---------------------------------------------------------------------------
+# QdrantIndex: the payload index must use Qdrant's text index type, and
+# delete_chunks must address the deterministic UUID point ids built from the
+# chunk ids.
+# ---------------------------------------------------------------------------
+
+
+async def test_initialize_creates_collection_and_payload_index(qdrant_index):
+    collection = await qdrant_index.client.get_collection(qdrant_index.collection_name)
+
+    assert collection.config.params.vectors.size == 4
+    payload_index = collection.payload_schema["chunk_content.content"]
+    assert payload_index.data_type == models.PayloadSchemaType.TEXT
+    assert payload_index.params.type == models.TextIndexType.TEXT
+
+
+async def test_initialize_skips_when_collection_exists(remote_client):
+    store = _vector_store()
+    index = QdrantIndex(remote_client, store)
+    await index.initialize()
+
+    # A second initialization must be a no-op rather than trying to recreate
+    # the collection or payload index.
+    await QdrantIndex(remote_client, store).initialize()
+
+    collection = await remote_client.get_collection(store.identifier)
+    assert "chunk_content.content" in collection.payload_schema
+    await remote_client.delete_collection(collection_name=store.identifier)
+
+
+async def test_delete_chunks_removes_expected_point_ids(qdrant_index):
+    await qdrant_index.add_chunks([_chunk("chunk-1"), _chunk("chunk-2")])
+
+    await qdrant_index.delete_chunks([ChunkForDeletion(chunk_id="chunk-1", document_id="doc-1")])
+
+    remaining = await qdrant_index.client.retrieve(
+        collection_name=qdrant_index.collection_name,
+        ids=[convert_id("chunk-1"), convert_id("chunk-2")],
+        with_payload=True,
+    )
+    assert [str(point.id) for point in remaining] == [convert_id("chunk-2")]
+    assert remaining[0].payload["_chunk_id"] == "chunk-2"
 
 
 def test_convert_id_is_deterministic_and_valid_uuid():
@@ -98,6 +118,11 @@ def test_convert_id_is_deterministic_and_valid_uuid():
 # so use before initialize() fails with a clean error instead of an
 # AttributeError.
 # ---------------------------------------------------------------------------
+
+
+def _make_adapter() -> QdrantVectorIOAdapter:
+    config = QdrantVectorIOConfig(url=QDRANT_URL, persistence=KVStoreReference(backend="kv_default", namespace="ns"))
+    return QdrantVectorIOAdapter(config=config, inference_api=MagicMock(), files_api=None)
 
 
 def test_client_accessor_raises_before_initialize():
@@ -121,9 +146,7 @@ async def test_register_vector_store_raises_before_initialize():
         await adapter.register_vector_store(_vector_store())
 
 
-async def test_initialize_creates_client(monkeypatch: pytest.MonkeyPatch):
-    fake_client_cls = MagicMock(name="FakeQdrantClient")
-    monkeypatch.setattr(qdrant_module, "AsyncQdrantClient", fake_client_cls)
+async def test_initialize_creates_remote_client(monkeypatch: pytest.MonkeyPatch):
     kvstore = AsyncMock()
     kvstore.values_in_range.return_value = []
     monkeypatch.setattr(qdrant_module, "kvstore_impl", AsyncMock(return_value=kvstore))
@@ -132,5 +155,8 @@ async def test_initialize_creates_client(monkeypatch: pytest.MonkeyPatch):
 
     await adapter.initialize()
 
-    assert adapter._client() is fake_client_cls.return_value
-    assert adapter.cache == {}
+    try:
+        assert isinstance(adapter._client(), AsyncQdrantClient)
+        assert adapter.cache == {}
+    finally:
+        await adapter._client().close()
